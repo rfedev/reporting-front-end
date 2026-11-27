@@ -21,7 +21,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from reporting_app.core.bigquery_client_manager import (
     LazyBigQueryModule,
     get_bigquery_client,
+    invalidate_on_auth_error,
     is_fatal_preview_error,
+    run_with_bigquery_auth_retry,
 )
 from reporting_app.core.bigquery_run import (
     DEFAULT_BQ_JOB_RESULT_TIMEOUT,
@@ -297,13 +299,16 @@ class ResultPreviewCache:
             shutil.rmtree(self._temp_dir, ignore_errors=True)
 
 
-def _resolve_project_and_client(
+class _NoPreviewProjectError(Exception):
+    """Internal marker raised when no GCP project can be resolved for preview."""
+
+
+def _resolve_project_context(
     table_or_sql: str = "",
     project_id: Optional[str] = None,
     workbench_dataset: str = "",
-    client: Optional[Any] = None,
-) -> Tuple[str, Any, str]:
-    """Resolve effective BigQuery project, workbench dataset, and Client instance."""
+) -> Tuple[str, str]:
+    """Resolve effective BigQuery project ID and workbench dataset without initializing a client."""
     resolved_wb = str(workbench_dataset or "").strip()
     if not resolved_wb:
         try:
@@ -331,6 +336,22 @@ def _resolve_project_and_client(
 
     if resolved_project and not os.environ.get("GOOGLE_CLOUD_PROJECT"):
         os.environ["GOOGLE_CLOUD_PROJECT"] = resolved_project
+
+    return resolved_project, resolved_wb
+
+
+def _resolve_project_and_client(
+    table_or_sql: str = "",
+    project_id: Optional[str] = None,
+    workbench_dataset: str = "",
+    client: Optional[Any] = None,
+) -> Tuple[str, Any, str]:
+    """Resolve effective BigQuery project, workbench dataset, and Client instance."""
+    resolved_project, resolved_wb = _resolve_project_context(
+        table_or_sql=table_or_sql,
+        project_id=project_id,
+        workbench_dataset=workbench_dataset,
+    )
 
     if client is None:
         try:
@@ -434,43 +455,51 @@ def fetch_bigquery_table_preview(
 ) -> ResultPreviewData:
     """Fetch up to ``limit`` rows from a BigQuery table using free list_rows() with view fallback."""
     max_rows = max(1, int(limit or 100))
-    active_project, client, resolved_wb = _resolve_project_and_client(
+    resolved_project, resolved_wb = _resolve_project_context(
         table_or_sql=table_name,
         project_id=project_id,
         workbench_dataset=workbench_dataset,
-        client=client,
     )
-    table_ref = normalize_bq_table_ref(
-        table_name,
-        default_project=active_project,
-        workbench_dataset=resolved_wb,
-    )
-    if not table_ref:
-        raise ValueError("Empty BigQuery table reference.")
+    err_project: Optional[str] = resolved_project or None
 
-    table_obj = None
-    table_type = ""
-    known_num_rows: Optional[int] = None
-    table_schema = None
+    def _execute_table_preview(cli: Any) -> ResultPreviewData:
+        nonlocal err_project
+        raw_cli_proj = getattr(cli, "project", "")
+        active_project = resolved_project or (raw_cli_proj if isinstance(raw_cli_proj, str) else "")
+        if not active_project:
+            raise _NoPreviewProjectError()
+        err_project = active_project
 
-    if hasattr(client, "get_table"):
-        try:
-            table_obj = client.get_table(table_ref)
-            raw_type = getattr(table_obj, "table_type", "")
-            table_type = raw_type.upper() if isinstance(raw_type, str) else ""
-            raw_num = getattr(table_obj, "num_rows", None)
-            if isinstance(raw_num, int) and not isinstance(raw_num, bool):
-                known_num_rows = raw_num
-            table_schema = getattr(table_obj, "schema", None)
-        except Exception as exc:
-            if is_fatal_preview_error(exc):
-                raise RuntimeError(format_bigquery_error(exc, active_project)) from exc
-            logger.debug(f"get_table({table_ref}) non-fatal note, continuing with list_rows: {exc}")
+        table_ref = normalize_bq_table_ref(
+            table_name,
+            default_project=active_project,
+            workbench_dataset=resolved_wb,
+        )
+        if not table_ref:
+            raise ValueError("Empty BigQuery table reference.")
 
-    def _run_select_fallback() -> ResultPreviewData:
-        sql = f"SELECT * FROM `{table_ref}` LIMIT {max_rows}"
-        try:
-            qjob = client.query(
+        table_obj = None
+        table_type = ""
+        known_num_rows: Optional[int] = None
+        table_schema = None
+
+        if hasattr(cli, "get_table"):
+            try:
+                table_obj = cli.get_table(table_ref)
+                raw_type = getattr(table_obj, "table_type", "")
+                table_type = raw_type.upper() if isinstance(raw_type, str) else ""
+                raw_num = getattr(table_obj, "num_rows", None)
+                if isinstance(raw_num, int) and not isinstance(raw_num, bool):
+                    known_num_rows = raw_num
+                table_schema = getattr(table_obj, "schema", None)
+            except Exception as exc:
+                if is_fatal_preview_error(exc):
+                    raise
+                logger.debug(f"get_table({table_ref}) non-fatal note, continuing with list_rows: {exc}")
+
+        def _run_select_fallback() -> ResultPreviewData:
+            sql = f"SELECT * FROM `{table_ref}` LIMIT {max_rows}"
+            qjob = cli.query(
                 sql,
                 project=active_project,
                 job_retry=None,
@@ -481,15 +510,52 @@ def fetch_bigquery_table_preview(
                 job_retry=None,
                 timeout=DEFAULT_BQ_JOB_RESULT_TIMEOUT,
             )
+            cols, col_types, col_modes, rows = collect_rows_from_iterator(
+                res_iter,
+                max_rows,
+                schema=getattr(res_iter, "schema", None) or table_schema,
+            )
+            raw_total = getattr(res_iter, "total_rows", None)
+            total_rows = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else known_num_rows
+            truncated = bool(
+                (total_rows is not None and total_rows > len(rows))
+                or (total_rows is None and len(rows) >= max_rows)
+            )
+            return ResultPreviewData(
+                key=cache_key or make_bq_cache_key(table_ref),
+                display_name=table_ref,
+                columns=cols,
+                column_types=col_types,
+                column_modes=col_modes,
+                rows=rows,
+                total_rows=total_rows,
+                row_limit=max_rows,
+                truncated=truncated,
+                source="bigquery",
+                source_detail="BigQuery View" if table_type == "VIEW" else "BigQuery Table",
+            )
+
+        if table_type in ("VIEW", "EXTERNAL") or not hasattr(cli, "list_rows"):
+            return _run_select_fallback()
+
+        try:
+            list_target = table_obj if (table_obj is not None and isinstance(getattr(table_obj, "table_id", None), str)) else table_ref
+            row_iter = cli.list_rows(list_target, max_results=max_rows)
         except Exception as exc:
-            raise RuntimeError(format_bigquery_error(exc, active_project)) from exc
+            if is_fatal_preview_error(exc):
+                raise
+            msg_lower = str(exc).lower()
+            if any(tok in msg_lower for tok in ("view", "cannot list", "not supported", "400", "external")):
+                logger.info(f"list_rows unsupported for {table_ref}, falling back to SELECT * LIMIT {max_rows}")
+                return _run_select_fallback()
+            raise
 
         cols, col_types, col_modes, rows = collect_rows_from_iterator(
-            res_iter,
+            row_iter,
             max_rows,
-            schema=getattr(res_iter, "schema", None) or table_schema,
+            schema=getattr(row_iter, "schema", None) or table_schema,
         )
-        raw_total = getattr(res_iter, "total_rows", None)
+        raw_total = getattr(row_iter, "total_rows", None)
         total_rows = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else known_num_rows
         truncated = bool(
             (total_rows is not None and total_rows > len(rows))
@@ -506,48 +572,26 @@ def fetch_bigquery_table_preview(
             row_limit=max_rows,
             truncated=truncated,
             source="bigquery",
-            source_detail="BigQuery View" if table_type == "VIEW" else "BigQuery Table",
+            source_detail="BigQuery Table",
         )
 
-    if table_type in ("VIEW", "EXTERNAL") or not hasattr(client, "list_rows"):
-        return _run_select_fallback()
-
     try:
-        list_target = table_obj if (table_obj is not None and isinstance(getattr(table_obj, "table_id", None), str)) else table_ref
-        row_iter = client.list_rows(list_target, max_results=max_rows)
+        return run_with_bigquery_auth_retry(
+            resolved_project,
+            _execute_table_preview,
+            explicit_client=client,
+            client_factory=bigquery.Client,
+        )
+    except _NoPreviewProjectError as exc:
+        raise RuntimeError(
+            "No Google Cloud project specified or resolved. "
+            "Configure Workbench Dataset in Settings or use project.dataset.table addresses."
+        ) from exc
+    except ValueError:
+        raise
     except Exception as exc:
-        if is_fatal_preview_error(exc):
-            raise RuntimeError(format_bigquery_error(exc, active_project)) from exc
-        msg_lower = str(exc).lower()
-        if any(tok in msg_lower for tok in ("view", "cannot list", "not supported", "400", "external")):
-            logger.info(f"list_rows unsupported for {table_ref}, falling back to SELECT * LIMIT {max_rows}")
-            return _run_select_fallback()
-        raise RuntimeError(format_bigquery_error(exc, active_project)) from exc
-
-    cols, col_types, col_modes, rows = collect_rows_from_iterator(
-        row_iter,
-        max_rows,
-        schema=getattr(row_iter, "schema", None) or table_schema,
-    )
-    raw_total = getattr(row_iter, "total_rows", None)
-    total_rows = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else known_num_rows
-    truncated = bool(
-        (total_rows is not None and total_rows > len(rows))
-        or (total_rows is None and len(rows) >= max_rows)
-    )
-    return ResultPreviewData(
-        key=cache_key or make_bq_cache_key(table_ref),
-        display_name=table_ref,
-        columns=cols,
-        column_types=col_types,
-        column_modes=col_modes,
-        rows=rows,
-        total_rows=total_rows,
-        row_limit=max_rows,
-        truncated=truncated,
-        source="bigquery",
-        source_detail="BigQuery Table",
-    )
+        invalidate_on_auth_error(exc)
+        raise RuntimeError(format_bigquery_error(exc, err_project)) from exc
 
 
 def load_csv_preview(
@@ -904,15 +948,22 @@ def fetch_bigquery_select_preview(
     if not substituted_sql.strip():
         raise ValueError(f"SQL file '{sql_path.name}' is empty.")
 
-    active_project, client, _ = _resolve_project_and_client(
+    resolved_project, _ = _resolve_project_context(
         table_or_sql=substituted_sql,
         project_id=project_id,
         workbench_dataset=workbench_dataset,
-        client=client,
     )
+    err_project: Optional[str] = resolved_project or None
 
-    try:
-        query_job = client.query(
+    def _run_select_preview(cli: Any) -> Tuple[Any, Any, Any]:
+        nonlocal err_project
+        raw_cli_proj = getattr(cli, "project", "")
+        active_project = resolved_project or (raw_cli_proj if isinstance(raw_cli_proj, str) else "")
+        if not active_project:
+            raise _NoPreviewProjectError()
+        err_project = active_project
+
+        query_job = cli.query(
             substituted_sql,
             project=active_project,
             job_retry=None,
@@ -923,8 +974,23 @@ def fetch_bigquery_select_preview(
             job_retry=None,
             timeout=DEFAULT_BQ_JOB_RESULT_TIMEOUT,
         )
+        return cli, query_job, results
+
+    try:
+        client, query_job, results = run_with_bigquery_auth_retry(
+            resolved_project,
+            _run_select_preview,
+            explicit_client=client,
+            client_factory=bigquery.Client,
+        )
+    except _NoPreviewProjectError as exc:
+        raise RuntimeError(
+            "No Google Cloud project specified or resolved. "
+            "Configure Workbench Dataset in Settings or use project.dataset.table addresses."
+        ) from exc
     except Exception as exc:
-        raise RuntimeError(format_bigquery_error(exc, active_project)) from exc
+        invalidate_on_auth_error(exc)
+        raise RuntimeError(format_bigquery_error(exc, err_project)) from exc
 
     child_jobs: List[Any] = []
     try:

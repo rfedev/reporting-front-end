@@ -48,8 +48,13 @@ from NodeGraphQt.qgraphics.port import PortItem
 from reporting_app.controllers.app_controller import AppController
 from reporting_app.controllers.flow_controller import ProcessFlowController
 from reporting_app.core.bigquery_client_manager import (
+    BigQueryConnectionStatus,
+    get_bigquery_connection_status,
     invalidate_bigquery_clients,
     prewarm_bigquery_async,
+    reconnect_bigquery_async,
+    register_connection_status_listener,
+    unregister_connection_status_listener,
 )
 from reporting_app.core.bigquery_run import (
     dry_run_bigquery_sql,
@@ -147,6 +152,8 @@ from reporting_app.presentation.flow_editor.execution_tab import FlowExecutionTa
 
 class ProcessFlowEditorWindow(QMainWindow):
     """Visual Process Flow Editor and unified main application window built on NodeGraphQt."""
+
+    _bq_status_changed = QtCore.Signal(object)
 
     def __init__(
         self,
@@ -1316,8 +1323,20 @@ class ProcessFlowEditorWindow(QMainWindow):
         self.left_panel.rename_flow_requested.connect(self._on_rename_process_flow)
         self.left_panel.remove_flow_requested.connect(self._on_remove_process_flow)
         self.left_panel.auth_requested.connect(self._on_auth_login)
+        self.left_panel.reconnect_bigquery_requested.connect(self._on_reconnect_bigquery)
         self.left_panel.settings_requested.connect(self._on_open_settings)
         self.left_panel.sync_requested.connect(self._on_manual_sync)
+        self._bq_status_changed.connect(self._apply_bigquery_status)
+
+        def _emit_bq_status(status: BigQueryConnectionStatus) -> None:
+            try:
+                self._bq_status_changed.emit(status)
+            except RuntimeError:
+                pass
+
+        self._bq_status_listener = _emit_bq_status
+        register_connection_status_listener(self._bq_status_listener)
+        self._apply_bigquery_status(get_bigquery_connection_status(), announce=False)
         self.left_panel.collapse_toggled.connect(self._on_left_panel_collapse_toggled)
         self.left_panel.pinned_reports_changed.connect(self._on_pinned_reports_changed)
         if self.app_controller and self.app_controller.repo:
@@ -2970,6 +2989,50 @@ class ProcessFlowEditorWindow(QMainWindow):
         finally:
             self._switching_flow = False
 
+    def _get_active_bq_project_id(self) -> Optional[str]:
+        """Resolve configured GCP project ID from Workbench Dataset or environment."""
+        import os
+
+        if self.app_controller and getattr(self.app_controller, "repo", None):
+            try:
+                wb = self.app_controller.repo.get_workbench_dataset().strip()
+                if wb and "." in wb:
+                    proj = wb.split(".")[0].strip()
+                    if proj:
+                        return proj
+            except Exception:
+                pass
+        env_proj = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+        return env_proj or None
+
+    def _on_reconnect_bigquery(self) -> None:
+        """Reset BigQuery session/credentials and verify bigquery.jobs.create access."""
+        if hasattr(self, "status_bar"):
+            self.status_bar.showMessage(
+                "Reconnecting BigQuery session & checking bigquery.jobs.create access...",
+                5000,
+            )
+        reconnect_bigquery_async(project_id=self._get_active_bq_project_id(), force_refresh=True)
+
+    def _apply_bigquery_status(
+        self,
+        status: BigQueryConnectionStatus,
+        announce: bool = True,
+    ) -> None:
+        """Update sidebar BigQuery status indicator and optionally show status bar feedback."""
+        if hasattr(self, "left_panel") and hasattr(self.left_panel, "set_bigquery_status"):
+            self.left_panel.set_bigquery_status(
+                status.state,
+                status.project_id,
+                status.message,
+                status.detail,
+            )
+        if announce and hasattr(self, "status_bar"):
+            if status.state == "ready" and status.message:
+                self.status_bar.showMessage(f"✓ {status.message}", 4000)
+            elif status.state in ("denied", "auth_error", "error") and status.message:
+                self.status_bar.showMessage(f"⚠ {status.message}", 6000)
+
     def _on_auth_login(self) -> None:
         """Run 'gcloud auth application-default login' in a terminal."""
         from reporting_app.utils.terminal import launch_in_terminal
@@ -4019,6 +4082,11 @@ class ProcessFlowEditorWindow(QMainWindow):
 
         # Stop debounce auto-save timer, shut down execution tab & preview workers, and delete temp preview files
         self._is_closing = True
+        if hasattr(self, "_bq_status_listener"):
+            try:
+                unregister_connection_status_listener(self._bq_status_listener)
+            except Exception:
+                pass
         if hasattr(self, "_auto_save_timer") and self._auto_save_timer.isActive():
             self._auto_save_timer.stop()
         if hasattr(self, "execution_tab"):

@@ -627,6 +627,7 @@ class FlowExecutionTab(QWidget):
             flow_name=flow_name,
             failed_node=target_node,
             errors=errors,
+            on_reset_session=getattr(self.editor_window, "_on_reconnect_bigquery", None),
             parent=self.editor_window or self,
         )
         dlg.exec()

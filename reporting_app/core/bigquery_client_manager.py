@@ -8,6 +8,7 @@ instances across Validate, query execution, imports, previews, and audit logging
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import os
 import sys
@@ -16,6 +17,16 @@ import warnings
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class BigQueryConnectionStatus:
+    """Snapshot of current BigQuery authentication and ``bigquery.jobs.create`` readiness."""
+
+    state: str = "idle"  # "idle" | "checking" | "ready" | "denied" | "auth_error" | "unconfigured" | "error"
+    project_id: Optional[str] = None
+    message: str = ""
+    detail: str = ""
 
 _ENV_CONFIGURED = False
 _ENV_LOCK = threading.Lock()
@@ -95,6 +106,35 @@ def is_fatal_preview_error(exc: BaseException) -> bool:
     return is_forbidden_error(exc) or is_unauthorized_error(exc) or is_not_found_error(exc)
 
 
+def is_permission_or_auth_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` represents a 403 permission error or 401/credential failure."""
+    if is_forbidden_error(exc) or is_unauthorized_error(exc):
+        return True
+    msg_lower = str(exc).lower()
+    return any(
+        tok in msg_lower
+        for tok in (
+            "403",
+            "401",
+            "bigquery.jobs.create",
+            "access denied",
+            "reauthentication",
+            "invalid_grant",
+            "invalid_rapt",
+        )
+    )
+
+
+def _classify_auth_error_state(exc: BaseException) -> str:
+    """Classify an auth/permission exception as ``'denied'`` (403) or ``'auth_error'`` (401)."""
+    if is_forbidden_error(exc):
+        return "denied"
+    msg_lower = str(exc).lower()
+    if any(tok in msg_lower for tok in ("403", "bigquery.jobs.create", "access denied", "permission")):
+        return "denied"
+    return "auth_error"
+
+
 class BigQueryClientManager:
     """Thread-safe pool managing shared ADC credentials and Keep-Alive BigQuery clients."""
 
@@ -106,7 +146,52 @@ class BigQueryClientManager:
         self._credentials: Optional[Any] = None
         self._default_project: Optional[str] = None
         self._invalidation_callbacks: List[Callable[[], None]] = []
+        self._status: BigQueryConnectionStatus = BigQueryConnectionStatus()
+        self._status_listeners: List[Callable[[BigQueryConnectionStatus], None]] = []
         self._warmup_thread: Optional[threading.Thread] = None
+        self._reconnect_thread: Optional[threading.Thread] = None
+
+    def get_connection_status(self) -> BigQueryConnectionStatus:
+        """Return the latest BigQuery connection status snapshot."""
+        with self._state_lock:
+            return self._status
+
+    def register_status_listener(self, callback: Callable[[BigQueryConnectionStatus], None]) -> None:
+        """Register a listener invoked whenever connection status changes."""
+        if not callable(callback):
+            return
+        with self._state_lock:
+            if callback not in self._status_listeners:
+                self._status_listeners.append(callback)
+
+    def unregister_status_listener(self, callback: Callable[[BigQueryConnectionStatus], None]) -> None:
+        """Remove a previously registered status listener."""
+        with self._state_lock:
+            if callback in self._status_listeners:
+                self._status_listeners.remove(callback)
+
+    def _emit_status(
+        self,
+        state: str,
+        project_id: Optional[str] = None,
+        message: str = "",
+        detail: str = "",
+    ) -> BigQueryConnectionStatus:
+        status = BigQueryConnectionStatus(
+            state=state,
+            project_id=project_id,
+            message=message,
+            detail=detail,
+        )
+        with self._state_lock:
+            self._status = status
+            listeners = list(self._status_listeners)
+        for listener in listeners:
+            try:
+                listener(status)
+            except Exception as exc:
+                logger.debug(f"BigQuery status listener callback failed: {exc}")
+        return status
 
     def register_invalidation_callback(self, callback: Callable[[], None]) -> None:
         """Register a hook invoked whenever cached credentials/clients are invalidated."""
@@ -244,21 +329,284 @@ class BigQueryClientManager:
                 logger.debug(f"Client invalidation callback failed: {exc}")
 
     def invalidate_on_auth_error(self, exc: BaseException) -> bool:
-        """Invalidate cached credentials/clients if ``exc`` represents an auth failure."""
-        msg_lower = str(exc).lower()
-        if is_unauthorized_error(exc) or any(
-            tok in msg_lower for tok in ("401", "reauthentication", "invalid_grant", "credentials")
-        ):
+        """Invalidate cached credentials/clients if ``exc`` represents an auth or permission failure."""
+        if is_permission_or_auth_error(exc) or "credentials" in str(exc).lower():
             self.invalidate_all()
             return True
         return False
+
+    def _reset_http_pool(self, client: Any) -> None:
+        """Close idle HTTP adapters on ``client`` and re-mount Keep-Alive adapter."""
+        session = getattr(client, "_http", None)
+        if session is not None:
+            adapters = getattr(session, "adapters", None)
+            if isinstance(adapters, dict):
+                for adapter in list(adapters.values()):
+                    try:
+                        if hasattr(adapter, "close") and callable(adapter.close):
+                            adapter.close()
+                    except Exception:
+                        pass
+        self._configure_keep_alive(client)
+
+    def refresh_credentials_fast(
+        self,
+        project_id: Optional[str] = None,
+        client: Optional[Any] = None,
+    ) -> Any:
+        """Refresh the OAuth2 access token in-place (~1-2s) and reset HTTP sockets on ``client``.
+
+        Falls back to full client invalidation and recreation if in-place refresh is
+        unsupported or fails.
+        """
+        explicit_project = str(project_id or "").strip()
+        norm_project = explicit_project or str(os.environ.get("GOOGLE_CLOUD_PROJECT", "")).strip()
+
+        target_client = client
+        if target_client is None:
+            with self._state_lock:
+                target_client = self._clients.get(norm_project)
+
+        creds = None
+        if target_client is not None:
+            creds = getattr(target_client, "_credentials", None) or getattr(target_client, "credentials", None)
+        if creds is None:
+            with self._cred_lock:
+                creds = self._credentials
+
+        if target_client is not None and creds is not None and callable(getattr(creds, "refresh", None)):
+            try:
+                with self._cred_lock:
+                    from google.auth.transport.requests import Request
+
+                    creds.refresh(Request())
+                self._reset_http_pool(target_client)
+                return target_client
+            except Exception as exc:
+                logger.debug(f"In-place OAuth token refresh failed, rebuilding pooled client: {exc}")
+
+        self.invalidate_all()
+        return self.get_client(project_id=project_id)
+
+    def run_with_auth_retry(
+        self,
+        project_id: Optional[str],
+        operation: Callable[[Any], Any],
+        *,
+        explicit_client: Optional[Any] = None,
+        client_factory: Optional[Callable[..., Any]] = None,
+    ) -> Any:
+        """Execute ``operation(client)`` with fast token refresh + 1 silent retry on 403/401.
+
+        Respects injected ``explicit_client`` instances and mocked ``client_factory``
+        callables by executing ``operation`` once without retry or pool mutation.
+        """
+        if explicit_client is not None:
+            return operation(explicit_client)
+
+        bq_mod = get_bigquery_module()
+        real_client_cls = getattr(bq_mod, "Client", None)
+        if client_factory is not None and client_factory is not real_client_cls:
+            mock_client = self.get_client(project_id=project_id, client_factory=client_factory)
+            return operation(mock_client)
+
+        client = self.get_client(project_id=project_id, client_factory=client_factory)
+        raw_proj = getattr(client, "project", None)
+        active_proj = str(project_id or (raw_proj if isinstance(raw_proj, str) else "") or "").strip() or None
+
+        try:
+            res = operation(client)
+            cur_status = self.get_connection_status()
+            if cur_status.state != "ready" or cur_status.project_id != active_proj:
+                msg = f"BigQuery ready ({active_proj})" if active_proj else "BigQuery ready"
+                detail = (
+                    f"Verified access on '{active_proj}'."
+                    if active_proj
+                    else "BigQuery operation succeeded."
+                )
+                self._emit_status("ready", active_proj, msg, detail)
+            return res
+        except Exception as exc:
+            if not is_permission_or_auth_error(exc):
+                raise
+
+            logger.info(
+                f"BigQuery returned auth/permission error ({exc}); refreshing OAuth token and retrying once..."
+            )
+            try:
+                refreshed_client = self.refresh_credentials_fast(project_id=project_id, client=client)
+            except Exception as refresh_exc:
+                err_state = _classify_auth_error_state(exc)
+                self._emit_status(
+                    err_state,
+                    active_proj,
+                    f"BigQuery access denied ({active_proj})"
+                    if err_state == "denied"
+                    else "BigQuery authentication required",
+                    str(refresh_exc),
+                )
+                self.invalidate_all()
+                raise exc from refresh_exc
+
+            try:
+                res = operation(refreshed_client)
+                msg = f"BigQuery ready ({active_proj})" if active_proj else "BigQuery ready"
+                detail = (
+                    f"Verified access on '{active_proj}'."
+                    if active_proj
+                    else "BigQuery operation succeeded."
+                )
+                self._emit_status("ready", active_proj, msg, detail)
+                return res
+            except Exception as retry_exc:
+                if is_permission_or_auth_error(retry_exc):
+                    err_state = _classify_auth_error_state(retry_exc)
+                    if err_state == "denied":
+                        msg = (
+                            f"BigQuery access denied ({active_proj})"
+                            if active_proj
+                            else "BigQuery access denied"
+                        )
+                        detail = (
+                            f"Missing permission on '{active_proj}'. Enable access in Idira, then click Reset BigQuery Session."
+                            if active_proj
+                            else "Missing BigQuery permission. Enable access in Idira, then click Reset BigQuery Session."
+                        )
+                    else:
+                        msg = "BigQuery authentication required"
+                        detail = "Credentials expired or invalid. Run gcloud auth login or click Reset BigQuery Session."
+                    self._emit_status(err_state, active_proj, msg, detail)
+                    self.invalidate_all()
+                raise
+
+    def verify_job_create_access(
+        self,
+        project_id: Optional[str] = None,
+        *,
+        force_refresh: bool = False,
+        timeout: float = 15.0,
+    ) -> BigQueryConnectionStatus:
+        """Check ``bigquery.jobs.create`` permission via a zero-byte ``SELECT 1`` dry-run."""
+        configure_bigquery_env()
+        target_project = str(
+            project_id or os.environ.get("GOOGLE_CLOUD_PROJECT", "") or self._default_project or ""
+        ).strip()
+        self._emit_status(
+            "checking",
+            target_project or None,
+            "Checking BigQuery access...",
+            f"Verifying bigquery.jobs.create on '{target_project}'..." if target_project else "",
+        )
+
+        try:
+            if force_refresh:
+                with self._state_lock:
+                    existing_client = self._clients.get(target_project)
+                if existing_client is not None:
+                    client = self.refresh_credentials_fast(
+                        project_id=target_project or None,
+                        client=existing_client,
+                    )
+                else:
+                    self.invalidate_all()
+                    client = self.get_client(project_id=target_project or None)
+            else:
+                client = self.get_client(project_id=target_project or None)
+        except Exception as exc:
+            err_state = _classify_auth_error_state(exc) if is_permission_or_auth_error(exc) else "error"
+            self.invalidate_all()
+            return self._emit_status(
+                err_state,
+                target_project or None,
+                "BigQuery authentication required" if err_state == "auth_error" else "BigQuery connection error",
+                str(exc),
+            )
+
+        raw_proj = getattr(client, "project", None)
+        active_project = target_project or (raw_proj.strip() if isinstance(raw_proj, str) else "")
+        if not active_project:
+            return self._emit_status(
+                "unconfigured",
+                None,
+                "No BigQuery project configured",
+                "Configure Workbench Dataset in Settings to verify BigQuery access.",
+            )
+
+        bq_mod = get_bigquery_module()
+        if not hasattr(client, "query") or not hasattr(bq_mod, "QueryJobConfig"):
+            return self._emit_status(
+                "idle",
+                active_project,
+                f"BigQuery client initialized ({active_project})",
+                "Dry-run probe skipped (non-standard client).",
+            )
+
+        try:
+            job_config = bq_mod.QueryJobConfig(dry_run=True, use_query_cache=False)
+            client.query(
+                "SELECT 1",
+                job_config=job_config,
+                project=active_project,
+                job_retry=None,
+                timeout=timeout,
+            )
+            return self._emit_status(
+                "ready",
+                active_project,
+                f"BigQuery ready ({active_project})",
+                f"Verified bigquery.jobs.create permission on '{active_project}'.",
+            )
+        except Exception as exc:
+            err_state = _classify_auth_error_state(exc) if is_permission_or_auth_error(exc) else "error"
+            if err_state == "auth_error" or force_refresh:
+                self.invalidate_all()
+            if err_state == "denied":
+                msg = f"BigQuery access denied ({active_project})"
+                detail = f"Missing bigquery.jobs.create on '{active_project}'. Enable access in Idira, then click Reconnect."
+            elif err_state == "auth_error":
+                msg = "BigQuery authentication required"
+                detail = "Credentials expired or missing. Run gcloud auth login (🔑) or click Reconnect."
+            else:
+                msg = f"BigQuery check failed ({active_project})"
+                detail = str(exc)
+            return self._emit_status(err_state, active_project, msg, detail)
+
+    def reconnect_async(
+        self,
+        project_id: Optional[str] = None,
+        force_refresh: bool = True,
+        on_complete: Optional[Callable[[BigQueryConnectionStatus], None]] = None,
+    ) -> threading.Thread:
+        """Refresh BigQuery session and verify ``bigquery.jobs.create`` in a background thread."""
+        configure_bigquery_env()
+        target_project = str(
+            project_id or os.environ.get("GOOGLE_CLOUD_PROJECT", "") or self._default_project or ""
+        ).strip() or None
+
+        with self._state_lock:
+            if self._reconnect_thread is not None and self._reconnect_thread.is_alive():
+                return self._reconnect_thread
+
+            def _reconnect() -> None:
+                status = self.verify_job_create_access(project_id=target_project, force_refresh=force_refresh)
+                if callable(on_complete):
+                    try:
+                        on_complete(status)
+                    except Exception as exc:
+                        logger.debug(f"reconnect_async callback error: {exc}")
+
+            th = threading.Thread(target=_reconnect, daemon=True, name="BigQueryReconnect")
+            self._reconnect_thread = th
+            th.start()
+            return th
 
     def prewarm_async(
         self,
         project_id: Optional[str] = None,
         include_pandas: bool = True,
+        verify_access: bool = True,
     ) -> threading.Thread:
-        """Pre-import heavy SDK/DataFrame libraries and initialize a pooled client in the background."""
+        """Pre-import heavy SDK/DataFrame libraries, initialize client, and verify access."""
         configure_bigquery_env()
         target_project = str(project_id or os.environ.get("GOOGLE_CLOUD_PROJECT", "")).strip() or None
 
@@ -273,6 +621,8 @@ class BigQueryClientManager:
                         import pandas  # noqa: F401
                     if target_project:
                         self.get_client(target_project)
+                        if verify_access:
+                            self.verify_job_create_access(project_id=target_project, force_refresh=False)
                 except Exception as exc:
                     logger.debug(f"Background BigQuery warmup skipped/incomplete: {exc}")
 
@@ -308,6 +658,64 @@ def get_bigquery_client(
     return get_client_manager().get_client(project_id=project_id, client_factory=client_factory)
 
 
+def run_with_bigquery_auth_retry(
+    project_id: Optional[str],
+    operation: Callable[[Any], Any],
+    *,
+    explicit_client: Optional[Any] = None,
+    client_factory: Optional[Callable[..., Any]] = None,
+) -> Any:
+    """Execute ``operation(client)`` with fast OAuth token refresh + 1 retry on 403/401."""
+    return get_client_manager().run_with_auth_retry(
+        project_id=project_id,
+        operation=operation,
+        explicit_client=explicit_client,
+        client_factory=client_factory,
+    )
+
+
+def verify_bigquery_access(
+    project_id: Optional[str] = None,
+    *,
+    force_refresh: bool = False,
+    timeout: float = 15.0,
+) -> BigQueryConnectionStatus:
+    """Verify ``bigquery.jobs.create`` permission via a zero-byte dry-run probe."""
+    return get_client_manager().verify_job_create_access(
+        project_id=project_id,
+        force_refresh=force_refresh,
+        timeout=timeout,
+    )
+
+
+def reconnect_bigquery_async(
+    project_id: Optional[str] = None,
+    force_refresh: bool = True,
+    on_complete: Optional[Callable[[BigQueryConnectionStatus], None]] = None,
+) -> threading.Thread:
+    """Refresh BigQuery session and verify access in a background thread."""
+    return get_client_manager().reconnect_async(
+        project_id=project_id,
+        force_refresh=force_refresh,
+        on_complete=on_complete,
+    )
+
+
+def get_bigquery_connection_status() -> BigQueryConnectionStatus:
+    """Return the latest BigQuery connection status snapshot."""
+    return get_client_manager().get_connection_status()
+
+
+def register_connection_status_listener(callback: Callable[[BigQueryConnectionStatus], None]) -> None:
+    """Register a listener invoked when BigQuery connection status changes."""
+    get_client_manager().register_status_listener(callback)
+
+
+def unregister_connection_status_listener(callback: Callable[[BigQueryConnectionStatus], None]) -> None:
+    """Unregister a previously registered BigQuery connection status listener."""
+    get_client_manager().unregister_status_listener(callback)
+
+
 def invalidate_bigquery_clients() -> None:
     """Clear all pooled BigQuery clients and cached ADC credentials."""
     get_client_manager().invalidate_all()
@@ -321,9 +729,14 @@ def invalidate_on_auth_error(exc: BaseException) -> bool:
 def prewarm_bigquery_async(
     project_id: Optional[str] = None,
     include_pandas: bool = True,
+    verify_access: bool = True,
 ) -> threading.Thread:
     """Launch non-blocking background warmup of BigQuery SDK, pandas, and initial client."""
-    return get_client_manager().prewarm_async(project_id=project_id, include_pandas=include_pandas)
+    return get_client_manager().prewarm_async(
+        project_id=project_id,
+        include_pandas=include_pandas,
+        verify_access=verify_access,
+    )
 
 
 def close_bigquery_clients() -> None:

@@ -16,10 +16,10 @@ import warnings
 
 from reporting_app.core.bigquery_client_manager import (
     configure_bigquery_env,
-    get_bigquery_client,
     get_bigquery_module,
     invalidate_on_auth_error,
     register_invalidation_callback,
+    run_with_bigquery_auth_retry,
 )
 
 configure_bigquery_env()
@@ -240,11 +240,6 @@ def record_audit_run(
     try:
         bigquery = get_bigquery_module()
 
-        if client is None:
-            client = get_bigquery_client(project_id, client_factory=bigquery.Client)
-
-        ensure_audit_table(client, table_id)
-
         # Prepare parameters JSON string
         params_val = flow_data.get("parameters", {})
         if isinstance(params_val, (dict, list)):
@@ -288,29 +283,39 @@ def record_audit_run(
         if not rows_to_insert:
             return True
 
-        # 1. Attempt batch load job (supported on Free Tier, Sandbox, and Paid tiers without streaming restrictions)
-        try:
-            job_config = bigquery.LoadJobConfig(
-                schema=get_audit_table_schema(),
-                write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-                create_disposition=bigquery.CreateDisposition.CREATE_IF_NEEDED,
-            )
-            load_job = client.load_table_from_json(rows_to_insert, table_id, job_config=job_config)
-            if hasattr(load_job, "result"):
-                load_job.result(timeout=60)
+        def _write_audit(cli: Any) -> bool:
+            ensure_audit_table(cli, table_id)
+
+            # 1. Attempt batch load job (supported on Free Tier, Sandbox, and Paid tiers without streaming restrictions)
+            try:
+                job_config = bigquery.LoadJobConfig(
+                    schema=get_audit_table_schema(),
+                    write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+                    create_disposition=bigquery.CreateDisposition.CREATE_IF_NEEDED,
+                )
+                load_job = cli.load_table_from_json(rows_to_insert, table_id, job_config=job_config)
+                if hasattr(load_job, "result"):
+                    load_job.result(timeout=60)
+                logger.info(f"Successfully recorded {len(rows_to_insert)} audit row(s) to BigQuery table '{table_id}'.")
+                return True
+            except Exception as load_err:
+                logger.debug(f"Batch load job for audit logging failed ({load_err}), falling back to streaming insert...")
+
+            # 2. Fallback to streaming insert (tabledata.insertAll)
+            errors = cli.insert_rows_json(table_id, rows_to_insert)
+            if errors:
+                logger.warning(f"BigQuery audit insert reported errors for {table_id}: {errors}")
+                return False
+
             logger.info(f"Successfully recorded {len(rows_to_insert)} audit row(s) to BigQuery table '{table_id}'.")
             return True
-        except Exception as load_err:
-            logger.debug(f"Batch load job for audit logging failed ({load_err}), falling back to streaming insert...")
 
-        # 2. Fallback to streaming insert (tabledata.insertAll)
-        errors = client.insert_rows_json(table_id, rows_to_insert)
-        if errors:
-            logger.warning(f"BigQuery audit insert reported errors for {table_id}: {errors}")
-            return False
-
-        logger.info(f"Successfully recorded {len(rows_to_insert)} audit row(s) to BigQuery table '{table_id}'.")
-        return True
+        return run_with_bigquery_auth_retry(
+            project_id,
+            _write_audit,
+            explicit_client=client,
+            client_factory=bigquery.Client,
+        )
 
     except Exception as e:
         invalidate_on_auth_error(e)

@@ -20,10 +20,10 @@ import warnings
 from reporting_app.core.bigquery_client_manager import (
     LazyBigQueryModule,
     configure_bigquery_env,
-    get_bigquery_client,
     invalidate_on_auth_error,
     is_forbidden_error,
     is_unauthorized_error,
+    run_with_bigquery_auth_retry,
 )
 
 configure_bigquery_env()
@@ -148,23 +148,44 @@ def dry_run_bigquery_sql(
     if resolved_project and not os.environ.get("GOOGLE_CLOUD_PROJECT"):
         os.environ["GOOGLE_CLOUD_PROJECT"] = resolved_project
 
-    if client is None:
-        try:
-            client = get_bigquery_client(resolved_project, client_factory=bigquery.Client)
-        except Exception as exc:
-            full_err = format_bigquery_error(exc, resolved_project)
-            first_line = full_err.splitlines()[0] if full_err else str(exc)
-            return {
-                "valid": False,
-                "error_message": first_line,
-                "full_error": full_err,
-                "line": None,
-                "col": None,
-                "project_id": resolved_project,
-            }
+    class _NoProjectError(Exception):
+        pass
 
-    active_project = resolved_project or getattr(client, "project", None)
-    if not active_project:
+    active_project = resolved_project
+
+    def _do_dry_run(cli: Any) -> Tuple[str, Any]:
+        nonlocal active_project
+        proj = resolved_project or getattr(cli, "project", None)
+        if not proj:
+            raise _NoProjectError()
+        active_project = proj
+        job_config = bigquery.QueryJobConfig(dry_run=True, use_query_cache=False)
+        qjob = cli.query(
+            substituted_sql,
+            job_config=job_config,
+            project=proj,
+            job_retry=None,
+            timeout=30.0,
+        )
+        return proj, qjob
+
+    try:
+        active_project, query_job = run_with_bigquery_auth_retry(
+            resolved_project,
+            _do_dry_run,
+            explicit_client=client,
+            client_factory=bigquery.Client,
+        )
+        total_bytes = int(getattr(query_job, "total_bytes_processed", 0) or 0)
+        human_bytes = _format_bytes(total_bytes)
+        return {
+            "valid": True,
+            "total_bytes_processed": total_bytes,
+            "formatted_bytes": human_bytes,
+            "project_id": active_project,
+            "message": f"✓ Valid ({human_bytes} est.)",
+        }
+    except _NoProjectError:
         msg = (
             "No Google Cloud project resolved. Configure Workbench Dataset in Settings "
             "or reference a project in the SQL query."
@@ -176,25 +197,6 @@ def dry_run_bigquery_sql(
             "line": None,
             "col": None,
             "project_id": None,
-        }
-
-    try:
-        job_config = bigquery.QueryJobConfig(dry_run=True, use_query_cache=False)
-        query_job = client.query(
-            substituted_sql,
-            job_config=job_config,
-            project=active_project,
-            job_retry=None,
-            timeout=30.0,
-        )
-        total_bytes = int(getattr(query_job, "total_bytes_processed", 0) or 0)
-        human_bytes = _format_bytes(total_bytes)
-        return {
-            "valid": True,
-            "total_bytes_processed": total_bytes,
-            "formatted_bytes": human_bytes,
-            "project_id": active_project,
-            "message": f"✓ Valid ({human_bytes} est.)",
         }
     except Exception as exc:
         raw_msg = str(exc)
@@ -312,35 +314,44 @@ def run_bigquery_script(
     if project_id and not os.environ.get("GOOGLE_CLOUD_PROJECT"):
         os.environ["GOOGLE_CLOUD_PROJECT"] = project_id
 
-    # Initialize pooled BigQuery client using ADC with detected or explicit project_id
-    if client is None:
-        try:
-            client = get_bigquery_client(project_id, client_factory=bigquery.Client)
-        except Exception as e:
-            raise RuntimeError(format_bigquery_error(e, project_id)) from e
+    class _NoProjectError(Exception):
+        pass
 
-    # Fail fast if client has no valid project resolved
-    active_project = project_id or getattr(client, "project", None)
-    if not active_project:
+    logger.info(
+        f"Submitting BigQuery job for {query_name} (Project: {project_id or 'auto'}, "
+        f"Export to CSV: {should_export}, Create Tables: {has_output_tables})"
+    )
+    t_submit_start = datetime.now(timezone.utc)
+    active_project = project_id
+
+    def _submit_query(cli: Any) -> Tuple[Any, str, Any]:
+        nonlocal active_project
+        resolved = project_id or getattr(cli, "project", None)
+        if not resolved:
+            raise _NoProjectError()
+        active_project = resolved
+        # Pass job_retry=None and explicit timeout so permission errors fail fast instead of retrying for 10-40 mins
+        qjob = cli.query(
+            substituted_sql,
+            project=resolved,
+            job_retry=None,
+            timeout=DEFAULT_BQ_QUERY_TIMEOUT,
+        )
+        return cli, resolved, qjob
+
+    try:
+        client, active_project, query_job = run_with_bigquery_auth_retry(
+            project_id,
+            _submit_query,
+            explicit_client=client,
+            client_factory=bigquery.Client,
+        )
+    except _NoProjectError as e:
         raise RuntimeError(
             "No Google Cloud project specified or resolved for BigQuery execution. "
             "Please configure the Workbench Dataset (e.g. 'my-project.my_dataset') in Settings, "
             "or specify a project in the SQL query table addresses."
-        )
-
-    logger.info(
-        f"Submitting BigQuery job for {query_name} (Project: {active_project}, "
-        f"Export to CSV: {should_export}, Create Tables: {has_output_tables})"
-    )
-    t_submit_start = datetime.now(timezone.utc)
-    try:
-        # Pass job_retry=None and explicit timeout so permission errors fail fast instead of retrying for 10-40 mins
-        query_job = client.query(
-            substituted_sql,
-            project=active_project,
-            job_retry=None,
-            timeout=DEFAULT_BQ_QUERY_TIMEOUT,
-        )
+        ) from e
     except Exception as e:
         raise RuntimeError(format_bigquery_error(e, active_project)) from e
 
@@ -364,6 +375,7 @@ def run_bigquery_script(
             timeout=DEFAULT_BQ_JOB_RESULT_TIMEOUT,
         )
     except Exception as e:
+        invalidate_on_auth_error(e)
         raise RuntimeError(format_bigquery_error(e, active_project)) from e
 
     t_wait_end = datetime.now(timezone.utc)
@@ -763,12 +775,6 @@ def run_bigquery_import_file(
     if project_id and not os.environ.get("GOOGLE_CLOUD_PROJECT"):
         os.environ["GOOGLE_CLOUD_PROJECT"] = project_id
 
-    if client is None:
-        try:
-            client = get_bigquery_client(project_id, client_factory=bigquery.Client)
-        except Exception as e:
-            raise RuntimeError(format_bigquery_error(e, project_id)) from e
-
     bq_schema = None
     if schema_mode == "manual" and manual_schema:
         bq_schema = [
@@ -857,10 +863,20 @@ def run_bigquery_import_file(
         )
 
         logger.info(f"Loading Excel sheet '{sheet}' from {file_p} into BigQuery table {clean_dest}")
+        active_client = client
         try:
-            job = client.load_table_from_dataframe(
-                df, clean_dest, job_config=job_config, project=project_id, timeout=DEFAULT_BQ_QUERY_TIMEOUT
+            active_client, job = run_with_bigquery_auth_retry(
+                project_id,
+                lambda cli: (
+                    cli,
+                    cli.load_table_from_dataframe(
+                        df, clean_dest, job_config=job_config, project=project_id, timeout=DEFAULT_BQ_QUERY_TIMEOUT
+                    ),
+                ),
+                explicit_client=client,
+                client_factory=bigquery.Client,
             )
+            client = active_client
         except Exception as e:
             raise RuntimeError(format_bigquery_error(e, project_id)) from e
 
@@ -873,6 +889,7 @@ def run_bigquery_import_file(
         try:
             job.result(timeout=DEFAULT_BQ_JOB_RESULT_TIMEOUT)
         except Exception as e:
+            invalidate_on_auth_error(e)
             raise RuntimeError(format_bigquery_error(e, project_id)) from e
     else:
         # CSV file import
@@ -886,10 +903,21 @@ def run_bigquery_import_file(
 
         logger.info(f"Loading CSV {file_p} into BigQuery table {clean_dest} (Headers: {has_headers}, Schema: {schema_mode})")
         with open(file_p, "rb") as source_file:
-            try:
-                job = client.load_table_from_file(
+            def _load_csv(cli: Any) -> Tuple[Any, Any]:
+                source_file.seek(0)
+                loaded_job = cli.load_table_from_file(
                     source_file, clean_dest, job_config=job_config, project=project_id, timeout=DEFAULT_BQ_QUERY_TIMEOUT
                 )
+                return cli, loaded_job
+
+            try:
+                active_client, job = run_with_bigquery_auth_retry(
+                    project_id,
+                    _load_csv,
+                    explicit_client=client,
+                    client_factory=bigquery.Client,
+                )
+                client = active_client
             except Exception as e:
                 raise RuntimeError(format_bigquery_error(e, project_id)) from e
 
@@ -902,6 +930,7 @@ def run_bigquery_import_file(
             try:
                 job.result(timeout=DEFAULT_BQ_JOB_RESULT_TIMEOUT)
             except Exception as e:
+                invalidate_on_auth_error(e)
                 raise RuntimeError(format_bigquery_error(e, project_id)) from e
 
     row_count = None

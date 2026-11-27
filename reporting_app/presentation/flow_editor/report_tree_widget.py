@@ -336,6 +336,7 @@ class ReportFlowTreePanel(QWidget):
     rename_flow_requested = Signal(str, str)  # (report_key, flow_name)
     remove_flow_requested = Signal(str, str)  # (report_key, flow_name)
     auth_requested = Signal()
+    reconnect_bigquery_requested = Signal()
     settings_requested = Signal()
     sync_requested = Signal()
     collapse_toggled = Signal(bool)  # is_collapsed
@@ -452,6 +453,12 @@ class ReportFlowTreePanel(QWidget):
         self.auth_btn.clicked.connect(self.auth_requested.emit)
         bottom_bar.addWidget(self.auth_btn)
 
+        self.bq_reconnect_btn = QPushButton("🔌", self.expanded_widget)
+        self.bq_reconnect_btn.setFixedSize(28, 28)
+        self.bq_reconnect_btn.clicked.connect(self.reconnect_bigquery_requested.emit)
+        self.set_bigquery_status("idle")
+        bottom_bar.addWidget(self.bq_reconnect_btn)
+
         self.settings_btn = QPushButton("⚙", self.expanded_widget)
         self.settings_btn.setFixedSize(28, 28)
         self.settings_btn.setStyleSheet("QPushButton { font-size: 15px; padding: 0px; }")
@@ -515,6 +522,48 @@ class ReportFlowTreePanel(QWidget):
 
     def set_sync_visible(self, visible: bool) -> None:
         self.sync_btn.setVisible(bool(visible))
+
+    def set_bigquery_status(
+        self,
+        state: str,
+        project_id: Optional[str] = None,
+        message: str = "",
+        detail: str = "",
+    ) -> None:
+        """Update the BigQuery reconnect button border, background tint, and tooltip."""
+        self._bq_status_state = str(state or "idle")
+        if self._bq_status_state == "ready":
+            border, bg, hover = "#22c55e", "#163024", "#1d4231"
+            status_title = f"BigQuery Ready ({project_id})" if project_id else "BigQuery Ready"
+        elif self._bq_status_state == "checking":
+            border, bg, hover = "#f59e0b", "#332814", "#42341a"
+            status_title = "Checking BigQuery Access..."
+        elif self._bq_status_state in ("denied", "auth_error", "error"):
+            border, bg, hover = "#ef4444", "#3a1b1e", "#4c2226"
+            status_title = message or (
+                f"BigQuery Access Denied ({project_id})"
+                if project_id and self._bq_status_state == "denied"
+                else "BigQuery Connection Error"
+            )
+        else:
+            border, bg, hover = "#4b5563", "#2d3138", "#373c45"
+            status_title = message or "BigQuery Session Not Verified"
+
+        self.bq_reconnect_btn.setStyleSheet(
+            "QPushButton {"
+            f"  font-size: 13px; padding: 0px; border-radius: 4px;"
+            f"  border: 1px solid {border}; background-color: {bg};"
+            "}"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+        )
+
+        tip_lines = [status_title]
+        if project_id and project_id not in status_title:
+            tip_lines.append(f"Project: {project_id}")
+        if detail and detail != status_title:
+            tip_lines.append(detail)
+        tip_lines.append("Click to reset BigQuery session & verify bigquery.jobs.create access.")
+        self.bq_reconnect_btn.setToolTip("\n".join(tip_lines))
 
     def set_pinned_reports(self, pinned: Iterable[str]) -> None:
         """Set the list of pinned report keys without emitting pinned_reports_changed."""

@@ -1,6 +1,6 @@
 """Dialog for displaying process flow execution error details."""
 
-from typing import List, Optional
+from typing import Callable, List, Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
@@ -21,6 +21,7 @@ class FlowErrorDialog(QDialog):
         flow_name: str,
         failed_node: Optional[str] = None,
         errors: Optional[List[str]] = None,
+        on_reset_session: Optional[Callable[[], None]] = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -30,6 +31,7 @@ class FlowErrorDialog(QDialog):
 
         self._errors = list(errors or [])
         self._failed_node = failed_node
+        self._on_reset_session_cb = on_reset_session
 
         self._build_ui()
 
@@ -69,16 +71,25 @@ class FlowErrorDialog(QDialog):
 
         # Optional contextual hints for permissions or credentials
         lower_err = full_text.lower()
-        if any(k in lower_err for k in ("roles/bigquery", "bigquery.jobs.create", "iam permission", "access denied", "403")):
+        is_permission_err = any(
+            k in lower_err
+            for k in ("roles/bigquery", "bigquery.jobs.create", "iam permission", "access denied", "403")
+        )
+        is_auth_err = any(
+            k in lower_err
+            for k in ("credentials", "auth", "401", "reauthentication", "gcloud")
+        )
+        if is_permission_err:
             hint_lbl = QLabel(
-                "💡 BigQuery Permission Tip: Ensure your Google Cloud account has 'roles/bigquery.jobUser' on the project to execute queries, and 'roles/bigquery.dataViewer' to access tables."
+                "💡 BigQuery Permission Tip: Ensure your Google Cloud account has 'roles/bigquery.jobUser' on the project to execute queries, and 'roles/bigquery.dataViewer' to access tables. "
+                "If access was just enabled via Idira, click 'Reset BigQuery Session' below to refresh credentials and verify access."
             )
             hint_lbl.setStyleSheet("color: #60a5fa; font-size: 11px; font-weight: 500;")
             hint_lbl.setWordWrap(True)
             layout.addWidget(hint_lbl)
-        elif any(k in lower_err for k in ("credentials", "auth", "401", "reauthentication", "gcloud")):
+        elif is_auth_err:
             hint_lbl = QLabel(
-                "💡 Authentication Tip: If credentials expired or are missing, run 'gcloud auth application-default login' in your terminal."
+                "💡 Authentication Tip: If credentials expired or are missing, click 'Reset BigQuery Session' below or run 'gcloud auth application-default login' in your terminal."
             )
             hint_lbl.setStyleSheet("color: #fbbf24; font-size: 11px; font-style: italic;")
             hint_lbl.setWordWrap(True)
@@ -103,6 +114,26 @@ class FlowErrorDialog(QDialog):
         self.copy_btn.clicked.connect(self._on_copy)
         btn_row.addWidget(self.copy_btn)
 
+        if is_permission_err or is_auth_err:
+            self.reset_session_btn = QPushButton("Reset BigQuery Session")
+            self.reset_session_btn.setCursor(Qt.PointingHandCursor)
+            self.reset_session_btn.setToolTip(
+                "Refresh cached OAuth credentials and verify bigquery.jobs.create permission."
+            )
+            self.reset_session_btn.setStyleSheet(
+                "QPushButton {"
+                "  background-color: #1f3a5f;"
+                "  color: #dbeafe;"
+                "  border: 1px solid #3b82f6;"
+                "  border-radius: 4px;"
+                "  padding: 6px 12px;"
+                "}"
+                "QPushButton:hover { background-color: #254a78; }"
+                "QPushButton:disabled { background-color: #1c2838; color: #93c5fd; border-color: #334155; }"
+            )
+            self.reset_session_btn.clicked.connect(self._on_reset_session)
+            btn_row.addWidget(self.reset_session_btn)
+
         btn_row.addStretch(1)
 
         close_btn = QPushButton("Close")
@@ -123,6 +154,17 @@ class FlowErrorDialog(QDialog):
         btn_row.addWidget(close_btn)
 
         layout.addLayout(btn_row)
+
+    def _on_reset_session(self) -> None:
+        if callable(self._on_reset_session_cb):
+            self._on_reset_session_cb()
+        else:
+            from reporting_app.core.bigquery_client_manager import reconnect_bigquery_async
+
+            reconnect_bigquery_async(force_refresh=True)
+        if hasattr(self, "reset_session_btn"):
+            self.reset_session_btn.setText("Reconnecting & Verifying...")
+            self.reset_session_btn.setEnabled(False)
 
     def _on_copy(self) -> None:
         clipboard = QApplication.clipboard()
